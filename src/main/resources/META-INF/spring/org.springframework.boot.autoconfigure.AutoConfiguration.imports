@@ -1,0 +1,2 @@
+de.dappit.iron.logging.OtelLogbackAppenderAutoConfiguration
+de.dappit.iron.logging.NobodyWaitsForeverAutoConfiguration
