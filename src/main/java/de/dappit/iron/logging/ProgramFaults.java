@@ -41,7 +41,7 @@ final class ProgramFaults implements AutoCloseable {
         long now = System.nanoTime();
         if (said.merge(kind, now, (before, at) -> at - before < ONE_LINE_EACH.toNanos() ? before : at) == now) {
             LOG.error("event=program.fault error={} what=\"{}\" worker={}: this work ended without an answer to whoever waits for it", kind,
-                    String.valueOf(error.getMessage()).replaceAll("\\p{Cntrl}", " "), thread.getName());
+                    OneLine.of(String.valueOf(error.getMessage()), " "), thread.getName());
         }
     }
 

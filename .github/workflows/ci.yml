@@ -29,4 +29,4 @@ jobs:
     name: tests
     uses: dapp-it/ironflow-omphalos/.github/workflows/maven-verify.yml@1fc1a655f7527c83c18b86b8e1a1383c6e77e3de # v2.1.1
     with:
-      minimum-tests: 90
+      minimum-tests: 112

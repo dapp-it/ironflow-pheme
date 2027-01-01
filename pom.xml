@@ -30,7 +30,7 @@
 
     <properties>
         <!-- THE RELEASE VERSION, ONCE: the open parent's flatten plugin writes it into the installed pom. -->
-        <revision>2.1.0</revision>
+        <revision>2.1.1</revision>
     </properties>
 
     <!-- The dependencies of Iron-Flow's iron-common-logging, as they are; their versions are the open parent's. -->
@@ -64,6 +64,12 @@
         <dependency>
             <groupId>io.micrometer</groupId>
             <artifactId>micrometer-core</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <!-- The same limit on a management port of its own. Optional: a program without the actuator never loads the class. -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-actuator-autoconfigure</artifactId>
             <optional>true</optional>
         </dependency>
         <dependency>

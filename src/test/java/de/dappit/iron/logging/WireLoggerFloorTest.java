@@ -20,10 +20,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.logging.LoggingInitializationContext;
 import org.springframework.boot.logging.LoggingSystem;
 import org.springframework.mock.env.MockEnvironment;
@@ -100,26 +102,78 @@ class WireLoggerFloorTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"com.example.client.*", "com.example.client.", ".com.example", "com.example, org.example", "com..example"})
+    @ValueSource(strings = {"com.example.client.*", "com.example.client.", ".com.example", "com.example, org.example", "com..example", "com/example/client",
+            "com.example.client:", "com.example,org.example", "${NO_SUCH_NAME}", "com.${NO_SUCH_NAME}.wire"})
     void aNameNoLoggerCanHaveIsAnError(String wrong) throws Exception {
         LoggerContext context = configured("<floored>" + wrong + "</floored>");
-        assertThat(errors(context)).singleElement().asString().contains("<floored>", "[" + wrong + "]");
+        assertThat(errors(context)).singleElement().asString().contains("<floored>", "[" + wrong.replace("${NO_SUCH_NAME}", "NO_SUCH_NAME_IS_UNDEFINED") + "]");
         context.stop();
     }
 
     @Test
     void springBootDoesNotStartOnSuchAName(@TempDir Path folder) throws Exception {
-        Path configuration = Files.writeString(folder.resolve("logback-spring.xml"), CONFIGURATION.formatted("<floored>com.example.*</floored>"));
+        startedBySpringBoot(folder, CONFIGURATION.formatted("<floored>com.example.*</floored>"),
+                start -> assertThatThrownBy(start::run).hasMessageContaining("[com.example.*]"));
+    }
+
+    /** Spring Boot has a turbo filter of its own in place while it reads the configuration: only a filter of the program's is named. */
+    @Test
+    void underSpringBootOnlyAFilterOfTheProgramIsNamed(@TempDir Path folder) throws Exception {
+        LoggerContext program = (LoggerContext) LoggerFactory.getILoggerFactory();
+        startedBySpringBoot(folder, CONFIGURATION.formatted(""), start -> {
+            start.run();
+            assertThat(program.getTurboFilterList()).as("the floor is armed").hasAtLeastOneElementOfType(WireLoggerFloor.class);
+            assertThat(messages(program, Status.WARN)).isEmpty();
+        });
+        String other = "<turboFilter class=\"ch.qos.logback.classic.turbo.DuplicateMessageFilter\"/>";
+        startedBySpringBoot(folder, CONFIGURATION.formatted("").replace("<configuration>", "<configuration>" + other), start -> {
+            start.run();
+            assertThat(messages(program, Status.WARN)).singleElement().asString().contains("not the first <turboFilter>", "DuplicateMessageFilter");
+        });
+    }
+
+    /** Hands {@code check} the start of Spring Boot's logging with this configuration, and puts its default back afterwards. */
+    private void startedBySpringBoot(Path folder, String configuration, Consumer<Runnable> check) throws Exception {
+        Path file = Files.writeString(folder.resolve("logback-spring.xml"), configuration);
         LoggingInitializationContext program = new LoggingInitializationContext(new MockEnvironment());
         LoggingSystem logging = LoggingSystem.get(getClass().getClassLoader());
+        logging.cleanUp();
+        ((LoggerContext) LoggerFactory.getILoggerFactory()).getStatusManager().clear();
         logging.beforeInitialize();
         try {
-            assertThatThrownBy(() -> logging.initialize(program, configuration.toString(), null)).hasMessageContaining("[com.example.*]");
+            check.accept(() -> logging.initialize(program, file.toString(), null));
         } finally {
             logging.cleanUp();
             logging.beforeInitialize();
             logging.initialize(program, null, null);
         }
+    }
+
+    /** Logback hangs a nested class's logger under its outer one, and so does the floor. */
+    @Test
+    void aNestedClassIsUnderItsOuterOne() throws Exception {
+        LoggerContext context = configured("<floored>com.example.Client</floored><floored>org.example.Other$Wire</floored>");
+        assertThat(errors(context)).isEmpty();
+        assertThat(context.getLogger("com.example.Client$Wire").isDebugEnabled()).isFalse();
+        assertThat(context.getLogger("com.example.Client$Wire").isInfoEnabled()).isTrue();
+        assertThat(context.getLogger("org.example.Other$Wire$Frame").isDebugEnabled()).isFalse();
+        assertThat(context.getLogger("org.example.Other").isDebugEnabled()).isTrue();
+        assertThat(context.getLogger("com.example.Clients$Wire").isDebugEnabled()).isTrue();
+        assertThat(WireLoggerFloor.floored("io.lettuce.core.protocol.CommandHandler$Inner")).isTrue();
+        context.stop();
+    }
+
+    /** Logback asks its turbo filters in their order: the floor stands first, and says so where it does not. */
+    @Test
+    void aFloorThatIsNotTheFirstTurboFilterSaysSo() throws Exception {
+        String other = "<turboFilter class=\"ch.qos.logback.classic.turbo.DuplicateMessageFilter\"/>";
+        LoggerContext after = read(CONFIGURATION.formatted("").replace("<configuration>", "<configuration>" + other));
+        assertThat(messages(after, Status.WARN)).singleElement().asString().contains("not the first <turboFilter>", "DuplicateMessageFilter");
+        assertThat(errors(after)).isEmpty();
+        after.stop();
+        LoggerContext first = read(CONFIGURATION.formatted("").replace("<root", other + "<root"));
+        assertThat(messages(first, Status.WARN)).isEmpty();
+        first.stop();
     }
 
     private static final String CONFIGURATION = """
@@ -130,15 +184,23 @@ class WireLoggerFloorTest {
             """;
 
     private static LoggerContext configured(String inTheFloor) throws Exception {
+        return read(CONFIGURATION.formatted(inTheFloor));
+    }
+
+    private static LoggerContext read(String configuration) throws Exception {
         LoggerContext context = new LoggerContext();
         JoranConfigurator reader = new JoranConfigurator();
         reader.setContext(context);
-        reader.doConfigure(new ByteArrayInputStream(CONFIGURATION.formatted(inTheFloor).getBytes(StandardCharsets.UTF_8)));
+        reader.doConfigure(new ByteArrayInputStream(configuration.getBytes(StandardCharsets.UTF_8)));
         return context;
     }
 
     private static List<String> errors(LoggerContext context) {
-        return context.getStatusManager().getCopyOfStatusList().stream().filter(one -> one.getLevel() == Status.ERROR).map(Status::getMessage).toList();
+        return messages(context, Status.ERROR);
+    }
+
+    private static List<String> messages(LoggerContext context, int level) {
+        return context.getStatusManager().getCopyOfStatusList().stream().filter(one -> one.getLevel() == level).map(Status::getMessage).toList();
     }
 
     @Test

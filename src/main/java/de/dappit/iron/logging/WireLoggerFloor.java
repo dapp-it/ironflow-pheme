@@ -5,6 +5,7 @@ package de.dappit.iron.logging;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.turbo.TurboFilter;
 import ch.qos.logback.core.spi.FilterReply;
 import java.util.List;
@@ -38,7 +39,7 @@ import org.slf4j.Marker;
  * that are not wire loggers; every 500 prints it at ERROR; a trace span records it. So no credential may ride a URL: it
  * travels in a header.
  *
- * <p>Declared in a program's {@code logback-spring.xml}, so Logback re-reading its configuration re-arms it.
+ * <p>Declared in a program's {@code logback-spring.xml}, before every other turbo filter, so Logback re-reading its configuration re-arms it.
  */
 public class WireLoggerFloor extends TurboFilter {
 
@@ -109,16 +110,30 @@ public class WireLoggerFloor extends TurboFilter {
             "org.apache.pulsar.shade.org.asynchttpclient.spnego",
             "org.asynchttpclient.netty.handler");
 
-    private static final Pattern NAME = Pattern.compile("[^\\s*.]+(\\.[^\\s*.]+)*");
+    private static final Pattern NAME = Pattern.compile("[\\p{L}\\p{N}_$-]+(\\.[\\p{L}\\p{N}_$-]+)*");
+    /** What Logback writes for a variable that has no value. */
+    private static final String NO_VALUE = "_IS_UNDEFINED";
+    /** Spring Boot's own turbo filter stands first while it reads the configuration. It only denies, and Spring Boot takes it out when it is done. */
+    private static final String SPRING_BOOTS_OWN = "org.springframework.boot.logging.";
 
     private final List<String> own = new CopyOnWriteArrayList<>();
 
-    /** One more name for this floor: a {@code <floored>} element inside its {@code <turboFilter>}. What is no logger name is an error in Logback's status, on which Spring Boot refuses to start. */
+    /** One more name for this floor: a {@code <floored>} element inside its {@code <turboFilter>}. What is no logger name, or a variable without a value, is an error in Logback's status, on which Spring Boot refuses to start. */
     public void addFloored(String loggerName) {
-        if (NAME.matcher(loggerName).matches()) {
+        if (NAME.matcher(loggerName).matches() && !loggerName.contains(NO_VALUE)) {
             own.add(loggerName);
         } else {
             addError("<floored> takes the name of one logger, which covers everything under it, not [" + loggerName + "]");
+        }
+    }
+
+    /** Logback asks its turbo filters in their order, and the first that accepts or denies decides: what stands before the floor is named in a warning. */
+    @Override
+    public void start() {
+        super.start();
+        if (getContext() instanceof LoggerContext program) {
+            program.getTurboFilterList().stream().filter(one -> !(one instanceof WireLoggerFloor) && !one.getClass().getName().startsWith(SPRING_BOOTS_OWN)).findFirst().ifPresent(before ->
+                    addWarn("the wire-logger floor is not the first <turboFilter>: what " + before.getClass().getName() + " accepts, the floor is not asked about"));
         }
     }
 
@@ -135,9 +150,10 @@ public class WireLoggerFloor extends TurboFilter {
         return under(loggerName, FLOORED);
     }
 
+    /** Logback puts a logger under another at a dot and at a dollar sign, so a nested class is under its outer one. */
     private static boolean under(String loggerName, List<String> names) {
         for (String name : names) {
-            if (loggerName.startsWith(name) && (loggerName.length() == name.length() || loggerName.charAt(name.length()) == '.')) {
+            if (loggerName.startsWith(name) && (loggerName.length() == name.length() || ".$".indexOf(loggerName.charAt(name.length())) >= 0)) {
                 return true;
             }
         }
