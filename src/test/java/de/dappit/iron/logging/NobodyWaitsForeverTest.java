@@ -45,6 +45,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.SpringApplication;
+import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
+import org.springframework.boot.actuate.endpoint.annotation.ReadOperation;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.convert.ApplicationConversionService;
 import org.springframework.boot.test.context.runner.ReactiveWebApplicationContextRunner;
@@ -111,11 +113,20 @@ class NobodyWaitsForeverTest {
                     .GET("/lost-class", request -> Mono.fromCallable(() -> {
                         throw new NoClassDefFoundError("org/example/NotInTheProgram");
                     }).subscribeOn(Schedulers.boundedElastic()).then(ServerResponse.ok().build()))
+                    .GET("/fault-of-many-lines", request -> Mono.fromCallable(() -> {
+                        throw new LinkageError("one\ntwo\u0085three\u2028four\u2029five");
+                    }).subscribeOn(Schedulers.boundedElastic()).then(ServerResponse.ok().build()))
                     .GET("/never", request -> Mono.<ServerResponse>never().doOnCancel(ENDED::incrementAndGet))
                     .GET("/stream", request -> ServerResponse.ok().contentType(MediaType.TEXT_EVENT_STREAM)
                             .body(Flux.just("first").concatWith(Mono.just("late").delayElement(LONGER)), String.class))
                     .POST("/upload", request -> request.bodyToFlux(DataBuffer.class).map(NobodyWaitsForeverTest::arrived).reduce("", String::concat).flatMap(text -> ServerResponse.ok().bodyValue(text.length())))
                     .build();
+        }
+
+        /** A part of the management side that never answers, for the port it has of its own. */
+        @Bean
+        Silent silent() {
+            return new Silent();
         }
 
         @Bean
@@ -125,9 +136,19 @@ class NobodyWaitsForeverTest {
         }
     }
 
+    @Endpoint(id = "silent")
+    static class Silent {
+
+        @ReadOperation
+        Mono<String> never() {
+            return Mono.never();
+        }
+    }
+
     @BeforeAll
     static void start() {
-        app = SpringApplication.run(App.class, "--server.port=0", "--app.web.answer-within=" + LIMIT, "--spring.main.web-application-type=reactive");
+        app = SpringApplication.run(App.class, "--server.port=0", "--app.web.answer-within=" + LIMIT, "--spring.main.web-application-type=reactive",
+                "--management.server.port=0", "--management.endpoints.web.exposure.include=silent");
         port = ((WebServerApplicationContext) app).getWebServer().getPort();
         http = HttpClient.newHttpClient();
     }
@@ -246,6 +267,22 @@ class NobodyWaitsForeverTest {
     }
 
     @Test
+    void aManagementPortOfItsOwnHasTheSameLimit() throws Exception {
+        int management = Integer.parseInt(app.getEnvironment().getRequiredProperty("local.management.port"));
+        assertThat(management).isNotEqualTo(port);
+        HttpResponse<String> answer = http.send(request(management, "/actuator/silent"), HttpResponse.BodyHandlers.ofString());
+        assertThat(answer.statusCode()).isEqualTo(503);
+        assertThat(answer.body()).contains("\"requestId\":\"");
+        assertThat(http.send(request(management, "/actuator"), HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(200);
+    }
+
+    @Test
+    void aFaultIsNamedInOneLine() throws Exception {
+        assertThat(get("/fault-of-many-lines").statusCode()).isEqualTo(503);
+        assertThat(lines("event=program.fault")).singleElement().asString().contains("what=\"one two three four five\"");
+    }
+
+    @Test
     void aLimitOfNothingIsRefusedByName() {
         new ReactiveWebApplicationContextRunner().withInitializer(context -> context.getBeanFactory().setConversionService(ApplicationConversionService.getSharedInstance()))
                 .withUserConfiguration(NobodyWaitsForeverAutoConfiguration.class).withPropertyValues("app.web.answer-within=0s")
@@ -294,6 +331,10 @@ class NobodyWaitsForeverTest {
     }
 
     private static HttpRequest request(String path) {
+        return request(port, path);
+    }
+
+    private static HttpRequest request(int port, String path) {
         return HttpRequest.newBuilder(URI.create("http://localhost:" + port + path)).timeout(PATIENCE).build();
     }
 

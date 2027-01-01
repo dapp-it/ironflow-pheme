@@ -42,7 +42,8 @@ Your `logback-spring.xml`, with the floor first:
 
 Both `<logger>` lines ask for DEBUG. `reactor.netty` still prints nothing below INFO, because it is on the library's list, and
 neither does `com.example.client.wire`, because `<floored>` names it. Every other logger keeps the level you set, so
-`com.example.client` prints at DEBUG. If you have no name to add, leave `<floored>` out. The limit for an answer needs no line
+`com.example.client` prints at DEBUG. A name covers the nested classes of a class too: `com.example.Client` covers
+`com.example.Client$Wire`. If you have no name to add, leave `<floored>` out. The limit for an answer needs no line
 at all: a WebFlux program has it as soon as the library is on its class path.
 
 ## How to add it
@@ -53,7 +54,7 @@ at all: a WebFlux program has it as soon as the library is on its class path.
 <dependency>
     <groupId>de.dappit</groupId>
     <artifactId>iron-common-logging</artifactId>
-    <version>2.1.0</version>
+    <version>2.1.1</version>
 </dependency>
 ```
 
@@ -72,12 +73,19 @@ mvn -B -ntp install
 - **The wire-logger floor**, `de.dappit.iron.logging.WireLoggerFloor`: a Logback `TurboFilter` that denies DEBUG and
   TRACE to the loggers named in `WireLoggerFloor.FLOORED` and in your own `<floored>` elements, whatever level is set for
   them. A program arms it in its `logback-spring.xml`, as the example does, and Logback re-arms it whenever it reads its
-  configuration again. Without that element there is no floor.
+  configuration again. Without that element there is no floor. **It stands before every other `<turboFilter>`**: Logback asks
+  them in their order, and the floor is not asked about a line that a filter before it accepts. Where another one stands first,
+  a warning in Logback's status names it when the program starts.
 - **An answer for every request**, `NobodyWaitsForeverAutoConfiguration`:
   - In a reactive web program, a request on which nothing happens for `app.web.answer-within` (55 seconds by
     default) is ended, and the caller gets 503 with the request's id. A piece of the request's body arriving counts as
-    something happening, so a long upload is not silence. An answer that has begun, such as an event stream or a
-    WebSocket, is left alone. A limit of zero or less is refused at the start.
+    something happening, so a long upload is not silence. An answer begins with its first byte on the wire: what the program
+    does before that, such as saving a session, is part of its work. An answer that has begun, such as an event stream, a
+    download or a WebSocket, is left alone. A limit of zero or less is refused at the start.
+  - The 503 carries headers of its own only, among them `Cache-Control: no-store`; no header and no cookie of the ended work
+    goes with it. It has two seconds to be sent, and then the connection is closed. The line in the log,
+    `event=request.unanswered`, is written after that and says what became of the 503.
+  - A management port of its own, `management.server.port`, has the same limit.
   - In a program with meters, an `Error` that ended a piece of work on one of Reactor's workers, such as a missing
     class or no memory, is counted as `iron.program.fault`. It is also named in one line of the log, once a minute for
     each kind.
@@ -135,7 +143,8 @@ Spring MVC, and the connection lines of reactor-netty and of Jetty's client.
 
 **A client that is not in the table.** Find the loggers that print what it sends: run it once in a test with the root logger
 at TRACE, and search the output for a value you sent. Then name them, one `<floored>` element each, as the example does. What
-is no logger name, such as one with a `*` or a blank in it, stops Spring Boot at the start.
+is no logger name, such as one with a `*`, a comma, a colon or a blank in it, stops Spring Boot at the start, and so does a
+variable that has no value.
 
 **What the floor does not cover:**
 
@@ -148,6 +157,7 @@ is no logger name, such as one with a `*` or a blank in it, stops Spring Boot at
   at INFO with `profileSQL=true`; H2 does so with `TRACE_LEVEL_FILE=4`.
 - The headers of a request, when the program asks for them with `spring.mvc.log-request-details` or
   `spring.http.codecs.log-request-details`. Both are off unless you set them: leave them off.
+- A line that a library writes with `java.util.logging` at CONFIG. The bridge to SLF4J hands it on at INFO.
 - What a client writes past Logback, to a file of its own or to the console.
 - A class of your own that extends one of these clients' classes and logs under its own name.
 - A request's path, which many loggers print, at ERROR on every 500 too, and which a trace span records. So no credential
